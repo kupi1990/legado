@@ -87,6 +87,10 @@ class ReadAloudControls(
     private var barFrameAnimating = false
     /** 当前动画帧要求的外框屏幕左边界，布局完成后按实际 left 精确落到这里。 */
     private var animatedBarLeft: Float? = null
+    /** 胶囊容器动画期间应停留的屏幕左边界（容器自身可能因居中布局产生偏移）。 */
+    private var animatedCapsuleScreenLeft: Float? = null
+    /** 圆形暂停按钮动画期间应停留的屏幕左边界（按布局后的真实 left 补偿 padding）。 */
+    private var animatedPauseScreenLeft: Float? = null
     private var collapseAnimator: ValueAnimator? = null
     private var returnCoverAnimator: ValueAnimator? = null
     private var returnCoverWaiting = false
@@ -140,7 +144,17 @@ class ReadAloudControls(
         if (barFrameAnimating) {
             // 形态过渡中布局刚按当前帧宽度完成重排，用实际 left 校准屏幕左边界，
             // 不能再调用按目标宽度算位置的 position()。
+            val barLeft = animatedBarLeft ?: bar.x
             animatedBarLeft?.let { bar.translationX = it - bar.left }
+            // 胶囊容器是居中布局，比外框窄时自身有额外 left 偏移，要单独扣掉。
+            animatedCapsuleScreenLeft?.let {
+                capsule.translationX = it - barLeft - capsule.left
+            }
+            // 暂停按钮在 LinearLayout 内会受目标态左右 padding 影响，按重排后的真实位置补偿。
+            animatedPauseScreenLeft?.let {
+                binding.ivPauseAloud.translationX =
+                    it - barLeft - legacy.left - binding.ivPauseAloud.left
+            }
         } else if (!dragging) {
             position()
         }
@@ -444,6 +458,10 @@ class ReadAloudControls(
         to.isVisible = true
         barFrameAnimating = true
         animatedBarLeft = targetLeft
+        // 进入胶囊停在最终落点；退出胶囊停在起始落点。容器自身居中偏移由布局回调按实际 left 扣除。
+        animatedCapsuleScreenLeft = if (immersive) targetLeft else startLeft
+        animatedPauseScreenLeft = null
+        applyLegacyPauseFlowCompensation(!immersive)
         modeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -467,14 +485,15 @@ class ReadAloudControls(
                 // 内部封面/暂停/X 不随宽度动画滑动，也不做整组缩放。
                 val enteringOffset = targetLeft - currentLeft
                 val leavingOffset = startLeft - currentLeft
+                val capsuleScreenLeft = if (immersiveMode) targetLeft else startLeft
+                val capsuleRawLeft = capsuleLayoutLeft(currentWidth)
+                capsule.translationX = capsuleScreenLeft - currentLeft - capsuleRawLeft
                 if (immersiveMode) {
-                    capsule.translationX = enteringOffset
                     binding.ivCapsulePause.translationX = enteringOffset
                     binding.ivCapsuleStop.translationX = enteringOffset
                     legacy.translationX = leavingOffset
                 } else {
                     legacy.translationX = enteringOffset
-                    capsule.translationX = leavingOffset
                     binding.ivCapsulePause.translationX = exitPauseTx + leavingOffset
                     binding.ivCapsuleStop.translationX = exitStopTx + leavingOffset
                 }
@@ -499,6 +518,9 @@ class ReadAloudControls(
     private fun finishSwitchMode(showPause: Boolean) {
         barFrameAnimating = false
         animatedBarLeft = null
+        animatedCapsuleScreenLeft = null
+        animatedPauseScreenLeft = null
+        applyLegacyPauseFlowCompensation(false)
         if (!immersiveMode) settleLegacyCompact(showPause)
         legacy.isVisible = !immersiveMode
         capsule.isVisible = immersiveMode
@@ -668,6 +690,7 @@ class ReadAloudControls(
     /** 长条内部形态就位：compact=true 仅留圆暂停键，false 显从此页/此处听长条。 */
     private fun settleLegacyCompact(compact: Boolean) {
         legacyAnimatingCompact = null
+        applyLegacyPauseFlowCompensation(false)
         binding.ivPauseAloud.visibility = if (compact) View.VISIBLE else View.GONE
         longGroup.forEach { it.visibility = if (compact) View.GONE else View.VISIBLE }
         binding.ivPauseAloud.alpha = 1f
@@ -698,6 +721,9 @@ class ReadAloudControls(
         longGroup.forEach { it.visibility = View.VISIBLE }
         barFrameAnimating = true
         animatedBarLeft = targetLeft
+        animatedCapsuleScreenLeft = null
+        animatedPauseScreenLeft = if (targetCompact) targetLeft else startLeft
+        applyLegacyPauseFlowCompensation(true)
         legacyAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -706,8 +732,12 @@ class ReadAloudControls(
                 val currentWidth = (fromWidth + (toWidth - fromWidth) * p).roundToInt()
                 val currentLeft = startLeft + (targetLeft - startLeft) * p
                 applyAnimatedBarFrame(currentWidth, currentLeft)
-                // 圆暂停键停在进入/退出的固定落点，只让外框两侧边缘伸缩。
-                pauseBtn.translationX = if (targetCompact) targetLeft - currentLeft else startLeft - currentLeft
+                // 圆暂停键停在进入/退出的固定落点，只让外框两侧边缘伸缩；
+                // 先用当前布局位置估算，布局回调再用重排后的真实 left 校准 padding 偏移。
+                val pauseScreenLeft = if (targetCompact) targetLeft else startLeft
+                animatedPauseScreenLeft = pauseScreenLeft
+                pauseBtn.translationX =
+                    pauseScreenLeft - currentLeft - legacy.left - pauseBtn.left
                 if (targetCompact) {
                     pauseBtn.alpha = p
                     longGroup.forEach { it.alpha = 1f - p }
@@ -720,6 +750,8 @@ class ReadAloudControls(
                 override fun onAnimationEnd(animation: Animator) {
                     barFrameAnimating = false
                     animatedBarLeft = null
+                    animatedCapsuleScreenLeft = null
+                    animatedPauseScreenLeft = null
                     pauseBtn.translationX = 0f
                     settleLegacyCompact(targetCompact)
                     position()
@@ -727,6 +759,8 @@ class ReadAloudControls(
                 override fun onAnimationCancel(animation: Animator) {
                     barFrameAnimating = false
                     animatedBarLeft = null
+                    animatedCapsuleScreenLeft = null
+                    animatedPauseScreenLeft = null
                     pauseBtn.translationX = 0f
                     settleLegacyCompact(targetCompact)
                     position()
@@ -925,6 +959,23 @@ class ReadAloudControls(
         applyBarSize(width, barHeight)
         val nextLayoutLeft = oldLeft + (oldWidth - width) / 2f
         bar.translationX = left - nextLayoutLeft
+    }
+
+    /** 胶囊容器在外框中水平居中，宽度小于外框时自身 layout.left 会多出半宽差。 */
+    private fun capsuleLayoutLeft(currentWidth: Int): Float {
+        val lpWidth = capsule.layoutParams?.width ?: capsule.width
+        val containerWidth = if (lpWidth > 0) lpWidth else capsule.width
+        if (containerWidth <= 0) return capsule.left.toFloat()
+        return (currentWidth - containerWidth).coerceAtLeast(0) / 2f
+    }
+
+    /** 暂停键淡入淡出时临时消除它占用的 LinearLayout 宽度，避免两侧文字区位置被挤动。 */
+    private fun applyLegacyPauseFlowCompensation(active: Boolean) {
+        val width = if (active) barHeight.toFloat() else 0f
+        val direction = if (ViewCompat.getLayoutDirection(legacy) == ViewCompat.LAYOUT_DIRECTION_RTL) -1f else 1f
+        binding.llBackToSpeech.translationX = -direction * .75f * width
+        binding.vBarDivider.translationX = -direction * .5f * width
+        binding.llReadFromHere.translationX = -direction * .25f * width
     }
 
     @SuppressLint("ClickableViewAccessibility")
