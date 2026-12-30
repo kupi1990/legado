@@ -508,6 +508,9 @@ class QualityUi(
     fun applyQualityMode(animate: Boolean) {
         cachedGeomSignature = null
         val target = AppConfig.qualityVisual
+        // 老 UI 期间字幕分页器不会回调 QualityUi；切入质感 UI 前先按分页器真实字幕状态对齐，
+        // 避免已有字幕却先用无字幕几何排首帧，再补一次有字幕位置过渡。
+        if (target && !quality) syncSubtitlePresenceFromPager()
         val durationScale = Settings.Global.getFloat(
             activity.contentResolver,
             Settings.Global.ANIMATOR_DURATION_SCALE,
@@ -1222,6 +1225,7 @@ class QualityUi(
         deferEnterLayout: Boolean = false,
         geometrySettled: Boolean = false,
     ) {
+        if (target && !quality) syncSubtitlePresenceFromPager()
         quality = target
         animator = null
         bottomHidden = false
@@ -1395,6 +1399,15 @@ class QualityUi(
         val d = min(dOld, usableOld)
         val topOld = (usableOld - d) / 2
         return CoverGeom(d, topOld, visible = false, timerH = timerH) to SubtitlePlan(0, 0)
+    }
+
+    /** 从字幕分页器真实行列表同步有无字幕，供进入质感 UI 的首帧几何直接使用正确档位。 */
+    private fun syncSubtitlePresenceFromPager() {
+        val present = pager.hasSubtitleLines
+        if (hasSubtitle != present) {
+            hasSubtitle = present
+            cachedGeomSignature = null
+        }
     }
 
     private fun applySubtitlePlan(plan: SubtitlePlan) {

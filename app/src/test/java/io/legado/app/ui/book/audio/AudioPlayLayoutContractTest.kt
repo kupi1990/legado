@@ -28,4 +28,47 @@ class AudioPlayLayoutContractTest {
             coverPage.contains("app:layout_constraintTop_toBottomOf=\"@+id/iv_cover\""),
         )
     }
+
+    @Test
+    fun cachedLyricIsPreappliedBeforeEntryGeometryAndTransitionsRemainAnimated() {
+        val activity = File("src/main/java/io/legado/app/ui/book/audio/AudioPlayActivity.kt")
+            .readText()
+        val observer = activity.substringAfter("viewModel.titleData.observe(this)")
+            .substringBefore("viewModel.coverData.observe(this)")
+        val preapply = observer.indexOf("preapplyCachedLyric(lyric)")
+        val upLyric = observer.indexOf("upLyric(lyric)")
+        assertTrue("cached lyric must be preapplied before upLyric", preapply >= 0)
+        assertTrue("cached lyric must be preapplied before upLyric", upLyric > preapply)
+        assertTrue(
+            "current-audio cached lyric must be preapplied during page init",
+            activity.contains("preapplyCachedLyric(currentAudioLyric())"),
+        )
+
+        val quality = File("src/main/java/io/legado/app/ui/book/audio/quality/QualityUi.kt")
+            .readText()
+        val applyQualityMode = quality.substringAfter("fun applyQualityMode")
+            .substringBefore("fun isQuality")
+        val syncInApply = applyQualityMode.indexOf("syncSubtitlePresenceFromPager()")
+        val setStateCall = applyQualityMode.indexOf("setState(target)")
+        assertTrue(
+            "quality mode must sync pager subtitle presence before setState",
+            syncInApply >= 0 && setStateCall > syncInApply,
+        )
+
+        val setState = quality.substringAfter("private fun setState(")
+            .substringBefore("private fun rootWidth")
+        val syncInState = setState.indexOf("syncSubtitlePresenceFromPager()")
+        val setQualityFlag = setState.indexOf("quality = target")
+        assertTrue(
+            "setState must sync pager subtitle presence before geometry",
+            syncInState >= 0 && setQualityFlag > syncInState,
+        )
+
+        val setSubtitleLines = quality.substringAfter("fun setSubtitleLines")
+            .substringBefore("private fun animateSubtitleTextChange")
+        assertTrue(
+            "real subtitle presence changes must keep the cover transition animation",
+            setSubtitleLines.contains("animateCoverForSubtitleChange()"),
+        )
+    }
 }
