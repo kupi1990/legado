@@ -369,10 +369,11 @@ class ReadAloudControls(
     private fun switchMode(immersive: Boolean, showPause: Boolean) {
         val from = if (immersive) legacy else capsule
         val to = if (immersive) capsule else legacy
-        val fromWidth = barWidth.takeIf { it > 0 } ?: bar.width
         modeAnimator?.cancel()
         collapseAnimator?.cancel()
         legacyAnimator?.cancel()
+        val fromWidth = barWidth.takeIf { it > 0 } ?: bar.width
+        val startLeft = bar.x
         collapseAnimator = null
         collapsed = false
         capsuleExpanded = 1f
@@ -386,6 +387,14 @@ class ReadAloudControls(
             longGroup.forEach { it.alpha = if (showPause) 1f else 0f }
         }
         val toWidth = barWidth
+        val targetLeft = preferredBarLeft(toWidth, barHeight)
+        // 胶囊退出时叠加层按钮可能刚被 updateSize(false) 设为 GONE，过渡期间仍需可见以参与淡出。
+        binding.ivCapsulePause.visibility = View.VISIBLE
+        binding.ivCapsuleStop.visibility = View.VISIBLE
+        binding.ivCapsulePause.scaleX = 1f
+        binding.ivCapsulePause.scaleY = 1f
+        binding.ivCapsuleStop.scaleX = 1f
+        binding.ivCapsuleStop.scaleY = 1f
         from.isVisible = true
         to.isVisible = true
         modeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -394,51 +403,68 @@ class ReadAloudControls(
             addUpdateListener {
                 val progress = it.animatedValue as Float
                 from.alpha = 1f - progress
-                from.scaleX = 1f - .08f * progress
-                from.scaleY = 1f - .08f * progress
                 to.alpha = progress
-                to.scaleX = .92f + .08f * progress
-                to.scaleY = .92f + .08f * progress
                 // 叠加层按钮脱离胶囊容器，alpha 需跟随胶囊组一起淡入淡出
                 val capsuleAlpha = if (immersiveMode) progress else 1f - progress
                 binding.ivCapsulePause.alpha = capsuleAlpha
                 binding.ivCapsuleStop.alpha = capsuleAlpha
-                applyBarSize((fromWidth + (toWidth - fromWidth) * progress).roundToInt(), barHeight)
+                val currentWidth = (fromWidth + (toWidth - fromWidth) * progress).roundToInt()
+                val currentLeft = startLeft + (targetLeft - startLeft) * progress
+                applyAnimatedBarFrame(currentWidth, currentLeft)
+                // 进入的控件停在最终落点，退出的控件停在起始落点：只让外框左右边缘伸缩，
+                // 内部封面/暂停/X 不随宽度动画滑动，也不做整组缩放。
+                val enteringOffset = targetLeft - currentLeft
+                val leavingOffset = startLeft - currentLeft
+                if (immersiveMode) {
+                    capsule.translationX = enteringOffset
+                    binding.ivCapsulePause.translationX = enteringOffset
+                    binding.ivCapsuleStop.translationX = enteringOffset
+                    legacy.translationX = leavingOffset
+                } else {
+                    legacy.translationX = enteringOffset
+                    capsule.translationX = leavingOffset
+                    binding.ivCapsulePause.translationX = leavingOffset
+                    binding.ivCapsuleStop.translationX = leavingOffset
+                }
                 if (!immersiveMode) {
                     binding.ivPauseAloud.alpha = if (showPause) progress else 1f - progress
                     longGroup.forEach { it.alpha = if (showPause) 1f - progress else progress }
                 }
-                position()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!immersiveMode) settleLegacyCompact(showPause)
-                    from.isVisible = false
-                    from.alpha = 1f
-                    from.scaleX = 1f
-                    from.scaleY = 1f
-                    to.alpha = 1f
-                    to.scaleX = 1f
-                    to.scaleY = 1f
-                    if (immersiveMode) applyCapsuleExpansion() else applyBarSize(barWidth, barHeight)
-                    position()
-                    if (immersiveMode) resetAutoCollapse()
+                    finishSwitchMode(showPause)
                 }
 
                 override fun onAnimationCancel(animation: Animator) {
-                    if (!immersiveMode) settleLegacyCompact(showPause)
-                    from.isVisible = false
-                    from.alpha = 1f
-                    from.scaleX = 1f
-                    from.scaleY = 1f
-                    to.alpha = 1f
-                    to.scaleX = 1f
-                    to.scaleY = 1f
-                    if (immersiveMode) applyCapsuleExpansion() else applyBarSize(barWidth, barHeight)
+                    finishSwitchMode(showPause)
                 }
             })
             start()
         }
+    }
+
+    private fun finishSwitchMode(showPause: Boolean) {
+        if (!immersiveMode) settleLegacyCompact(showPause)
+        legacy.isVisible = !immersiveMode
+        capsule.isVisible = immersiveMode
+        legacy.alpha = 1f
+        capsule.alpha = 1f
+        legacy.translationX = 0f
+        capsule.translationX = 0f
+        binding.ivCapsulePause.translationX = 0f
+        binding.ivCapsuleStop.translationX = 0f
+        if (immersiveMode) {
+            applyCapsuleExpansion()
+        } else {
+            binding.ivCapsulePause.visibility = View.GONE
+            binding.ivCapsuleStop.visibility = View.GONE
+            binding.ivCapsulePause.alpha = 1f
+            binding.ivCapsuleStop.alpha = 1f
+            applyBarSize(barWidth, barHeight)
+        }
+        position()
+        if (immersiveMode) resetAutoCollapse()
     }
 
     private fun updateSize(immersive: Boolean) {
@@ -610,6 +636,8 @@ class ReadAloudControls(
             settleLegacyCompact(targetCompact)
             return
         }
+        val startLeft = bar.x
+        val targetLeft = preferredBarLeft(toWidth, barHeight)
         legacyAnimatingCompact = targetCompact
         val pauseBtn = binding.ivPauseAloud
         pauseBtn.visibility = View.VISIBLE
@@ -619,7 +647,11 @@ class ReadAloudControls(
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 val p = it.animatedValue as Float
-                applyBarSize((fromWidth + (toWidth - fromWidth) * p).roundToInt(), barHeight)
+                val currentWidth = (fromWidth + (toWidth - fromWidth) * p).roundToInt()
+                val currentLeft = startLeft + (targetLeft - startLeft) * p
+                applyAnimatedBarFrame(currentWidth, currentLeft)
+                // 圆暂停键停在进入/退出的固定落点，只让外框两侧边缘伸缩。
+                pauseBtn.translationX = if (targetCompact) targetLeft - currentLeft else startLeft - currentLeft
                 if (targetCompact) {
                     pauseBtn.alpha = p
                     longGroup.forEach { it.alpha = 1f - p }
@@ -629,8 +661,14 @@ class ReadAloudControls(
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) = settleLegacyCompact(targetCompact)
-                override fun onAnimationCancel(animation: Animator) = settleLegacyCompact(targetCompact)
+                override fun onAnimationEnd(animation: Animator) {
+                    pauseBtn.translationX = 0f
+                    settleLegacyCompact(targetCompact)
+                }
+                override fun onAnimationCancel(animation: Animator) {
+                    pauseBtn.translationX = 0f
+                    settleLegacyCompact(targetCompact)
+                }
             })
             start()
         }
@@ -793,6 +831,16 @@ class ReadAloudControls(
         )
     }
 
+    private fun preferredBarLeft(width: Int, height: Int): Float {
+        val (left, _, right, _) = safeBounds(width, height)
+        val dock = prefs.getBoolean(PreferKey.readAloudControlsDock, false)
+        // Keep the last manually chosen position when dragging is disabled.
+        var x = prefs.getFloat(PreferKey.readAloudControlsX, .5f)
+        x = if (x.isFinite()) x.coerceIn(0f, 1f) else .5f
+        if (dock) x = if (x < .5f) 0f else 1f
+        return left + (right - left) * x
+    }
+
     private fun position() {
         if (positionFrozen) return
         // 展开/收起时会先改目标宽高、后触发重排版；定位必须按目标尺寸算，
@@ -800,16 +848,20 @@ class ReadAloudControls(
         val targetWidth = if (barWidth > 0) barWidth else bar.width
         val targetHeight = if (barHeight > 0) barHeight else bar.height
         if (targetWidth == 0 || parent.height == 0 || dragging) return
-        val (left, top, right, bottom) = safeBounds(targetWidth, targetHeight)
-        val dock = prefs.getBoolean(PreferKey.readAloudControlsDock, false)
-        // Keep the last manually chosen position when dragging is disabled.
-        var x = prefs.getFloat(PreferKey.readAloudControlsX, .5f)
-        x = if (x.isFinite()) x.coerceIn(0f, 1f) else .5f
-        if (dock) x = if (x < .5f) 0f else 1f
+        val (_, top, _, bottom) = safeBounds(targetWidth, targetHeight)
         val y = prefs.getFloat(PreferKey.readAloudControlsY, -1f)
-        bar.x = left + (right - left) * x
+        bar.x = preferredBarLeft(targetWidth, targetHeight)
         bar.y = if (y.isFinite() && y >= 0f) top + (bottom - top) * y.coerceIn(0f, 1f)
         else (bottom - 24.dpToPx()).coerceAtLeast(top)
+    }
+
+    /** 动画帧设置外框宽度和屏幕左边缘：补偿根布局居中重排带来的半宽差，避免只有一侧边缘在动。 */
+    private fun applyAnimatedBarFrame(width: Int, left: Float) {
+        val oldLeft = bar.left.toFloat()
+        val oldWidth = bar.width
+        applyBarSize(width, barHeight)
+        val nextLayoutLeft = oldLeft + (oldWidth - width) / 2f
+        bar.translationX = left - nextLayoutLeft
     }
 
     @SuppressLint("ClickableViewAccessibility")
