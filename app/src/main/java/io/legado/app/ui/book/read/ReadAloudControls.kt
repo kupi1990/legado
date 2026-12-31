@@ -89,8 +89,11 @@ class ReadAloudControls(
     private var animatedBarLeft: Float? = null
     /** 胶囊容器动画期间应停留的屏幕左边界（容器自身可能因居中布局产生偏移）。 */
     private var animatedCapsuleScreenLeft: Float? = null
-    /** 圆形暂停按钮动画期间应停留的屏幕左边界（按布局后的真实 left 补偿 padding）。 */
-    private var animatedPauseScreenLeft: Float? = null
+    /** 长条内容层动画期间固定的屏幕左边界，保证其布局范围覆盖固定不动的元素，不依赖关闭裁剪。 */
+    private var animatedLegacyScreenLeft: Float? = null
+    /** 形态过渡期间需要固定在指定屏幕中心点的长条元素（文字区/分隔线/圆暂停键）。 */
+    private data class ScreenCenterPin(val view: View, val centerX: Float)
+    private var screenCenterPins: List<ScreenCenterPin> = emptyList()
     private var collapseAnimator: ValueAnimator? = null
     private var returnCoverAnimator: ValueAnimator? = null
     private var returnCoverWaiting = false
@@ -150,11 +153,12 @@ class ReadAloudControls(
             animatedCapsuleScreenLeft?.let {
                 capsule.translationX = it - barLeft - capsule.left
             }
-            // 暂停按钮在 LinearLayout 内会受目标态左右 padding 影响，按重排后的真实位置补偿。
-            animatedPauseScreenLeft?.let {
-                binding.ivPauseAloud.translationX =
-                    it - barLeft - legacy.left - binding.ivPauseAloud.left
+            // 长条内容层整体固定在进入终点/退出起点所在的完整宽度矩形内，默认裁剪下也不会切到内部元素。
+            animatedLegacyScreenLeft?.let {
+                legacy.translationX = it - barLeft
             }
+            // 长条文字区和暂停键也已重排完成，按真实 left/width 重新钉回固定屏幕中心。
+            applyScreenCenterPins()
         } else if (!dragging) {
             position()
         }
@@ -396,6 +400,7 @@ class ReadAloudControls(
         // 退出胶囊前先记录它真实的展开状态：已自动收成封面时按钮本来是隐藏/0 透明度，
         // 不能在这里被 updateSize(false) 和后续动画重新显示成 100%。
         val exitingCapsule = !immersive
+        val oldLegacyCompact = lastLegacyCompact ?: true
         val exitPauseAlpha = if (exitingCapsule &&
             binding.ivCapsulePause.visibility == View.VISIBLE
         ) binding.ivCapsulePause.alpha else 0f
@@ -414,17 +419,33 @@ class ReadAloudControls(
         legacyAnimator?.cancel()
         val fromWidth = barWidth.takeIf { it > 0 } ?: bar.width
         val startLeft = bar.x
+        // 进入胶囊时，长条是要退出的内容：在 updateSize/可见性切换前按当前真实布局采样中心点。
+        val outgoingLegacyPins = if (immersive) captureLegacyFormPins(oldLegacyCompact) else emptyList()
         collapseAnimator = null
         collapsed = false
         capsuleExpanded = 1f
         immersiveMode = immersive
         updateSize(immersive)
         if (!immersive) {
-            // 关闭沉浸封面回到长条态时，圆暂停键与「从此页/此处听」两组内容随形态动画一起交叉淡化
-            binding.ivPauseAloud.visibility = View.VISIBLE
-            longGroup.forEach { it.visibility = View.VISIBLE }
-            binding.ivPauseAloud.alpha = if (showPause) 0f else 1f
-            longGroup.forEach { it.alpha = if (showPause) 1f else 0f }
+            // 退出胶囊时只显示目标形态的内容，避免非目标形态的文字或按钮在交叉淡化中闪现。
+            binding.ivPauseAloud.apply {
+                visibility = if (showPause) View.VISIBLE else View.GONE
+                alpha = 1f
+            }
+            longGroup.forEach {
+                it.visibility = if (showPause) View.GONE else View.VISIBLE
+                it.alpha = 1f
+            }
+        } else {
+            // update() 已按目标态改过子控件可见性；进入胶囊时恢复退出前的长条形态再整组淡出。
+            binding.ivPauseAloud.apply {
+                visibility = if (oldLegacyCompact) View.VISIBLE else View.GONE
+                alpha = 1f
+            }
+            longGroup.forEach {
+                it.visibility = if (oldLegacyCompact) View.GONE else View.VISIBLE
+                it.alpha = 1f
+            }
         }
         val toWidth = barWidth
         val targetLeft = preferredBarLeft(toWidth, barHeight)
@@ -460,8 +481,24 @@ class ReadAloudControls(
         animatedBarLeft = targetLeft
         // 进入胶囊停在最终落点；退出胶囊停在起始落点。容器自身居中偏移由布局回调按实际 left 扣除。
         animatedCapsuleScreenLeft = if (immersive) targetLeft else startLeft
-        animatedPauseScreenLeft = null
-        applyLegacyPauseFlowCompensation(!immersive)
+        // 过渡期间让长条内容层按目标/退出形态的完整宽度布局，不随外框中间宽度压缩；
+        // 长条内容层固定在进入终点或退出起点所在的完整矩形内，文字区裁剪规则保持原样。
+        val legacyTransitionWidth = when {
+            immersive -> if (oldLegacyCompact) barHeight else legacyLongWidth
+            showPause -> barHeight
+            else -> toWidth
+        }
+        val legacyScreenLeft = if (immersive) startLeft else targetLeft
+        animatedLegacyScreenLeft = legacyScreenLeft
+        legacy.translationX = legacyScreenLeft - startLeft
+        lockLegacyTransitionWidth(legacyTransitionWidth)
+        screenCenterPins = if (immersive) {
+            outgoingLegacyPins
+        } else if (showPause) {
+            listOf(ScreenCenterPin(binding.ivPauseAloud, compactPauseCenterX(targetLeft)))
+        } else {
+            longGroupFinalCenterPins(targetLeft, toWidth)
+        }
         modeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -481,26 +518,20 @@ class ReadAloudControls(
                 val currentWidth = (fromWidth + (toWidth - fromWidth) * progress).roundToInt()
                 val currentLeft = startLeft + (targetLeft - startLeft) * progress
                 applyAnimatedBarFrame(currentWidth, currentLeft)
+                legacy.translationX = legacyScreenLeft - currentLeft
                 // 进入的控件停在最终落点，退出的控件停在起始落点：只让外框左右边缘伸缩，
                 // 内部封面/暂停/X 不随宽度动画滑动，也不做整组缩放。
-                val enteringOffset = targetLeft - currentLeft
-                val leavingOffset = startLeft - currentLeft
                 val capsuleScreenLeft = if (immersiveMode) targetLeft else startLeft
                 val capsuleRawLeft = capsuleLayoutLeft(currentWidth)
                 capsule.translationX = capsuleScreenLeft - currentLeft - capsuleRawLeft
                 if (immersiveMode) {
-                    binding.ivCapsulePause.translationX = enteringOffset
-                    binding.ivCapsuleStop.translationX = enteringOffset
-                    legacy.translationX = leavingOffset
+                    binding.ivCapsulePause.translationX = targetLeft - currentLeft
+                    binding.ivCapsuleStop.translationX = targetLeft - currentLeft
                 } else {
-                    legacy.translationX = enteringOffset
-                    binding.ivCapsulePause.translationX = exitPauseTx + leavingOffset
-                    binding.ivCapsuleStop.translationX = exitStopTx + leavingOffset
+                    binding.ivCapsulePause.translationX = exitPauseTx + startLeft - currentLeft
+                    binding.ivCapsuleStop.translationX = exitStopTx + startLeft - currentLeft
                 }
-                if (!immersiveMode) {
-                    binding.ivPauseAloud.alpha = if (showPause) progress else 1f - progress
-                    longGroup.forEach { it.alpha = if (showPause) 1f - progress else progress }
-                }
+                applyScreenCenterPins()
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -519,14 +550,15 @@ class ReadAloudControls(
         barFrameAnimating = false
         animatedBarLeft = null
         animatedCapsuleScreenLeft = null
-        animatedPauseScreenLeft = null
-        applyLegacyPauseFlowCompensation(false)
+        animatedLegacyScreenLeft = null
+        legacy.translationX = 0f
+        restoreLegacyMatchParent()
+        clearScreenCenterPins()
         if (!immersiveMode) settleLegacyCompact(showPause)
         legacy.isVisible = !immersiveMode
         capsule.isVisible = immersiveMode
         legacy.alpha = 1f
         capsule.alpha = 1f
-        legacy.translationX = 0f
         capsule.translationX = 0f
         binding.ivCapsulePause.translationX = 0f
         binding.ivCapsuleStop.translationX = 0f
@@ -690,7 +722,9 @@ class ReadAloudControls(
     /** 长条内部形态就位：compact=true 仅留圆暂停键，false 显从此页/此处听长条。 */
     private fun settleLegacyCompact(compact: Boolean) {
         legacyAnimatingCompact = null
-        applyLegacyPauseFlowCompensation(false)
+        clearScreenCenterPins()
+        binding.ivPauseAloud.translationX = 0f
+        longGroup.forEach { it.translationX = 0f }
         binding.ivPauseAloud.visibility = if (compact) View.VISIBLE else View.GONE
         longGroup.forEach { it.visibility = if (compact) View.GONE else View.VISIBLE }
         binding.ivPauseAloud.alpha = 1f
@@ -698,7 +732,7 @@ class ReadAloudControls(
         lastLegacyCompact = compact
     }
 
-    /** 圆暂停键 ↔ 长条形态过渡：外框宽度插值 + 两组交叉淡化，终态落可见性。 */
+    /** 圆暂停键 ↔ 长条形态过渡：只让外框宽度变化，内部元素固定在进入终点或退出起点。 */
     private fun animateLegacyForm(targetCompact: Boolean, fromWidth: Int) {
         // 重复 update()（readAloudFollow/aloud_state 连发）会在动画刚起 3ms 后再次进入，
         // 此时 updateSize 已把 barWidth 改成目标宽度，若继续走会因 widthEq 直接落终态掐掉动画。
@@ -717,13 +751,33 @@ class ReadAloudControls(
         val targetLeft = preferredBarLeft(toWidth, barHeight)
         legacyAnimatingCompact = targetCompact
         val pauseBtn = binding.ivPauseAloud
+        // 退出的控件按当前真实布局采样；进入的控件直接按目标形态的最终布局计算。
+        val leavingPins = if (targetCompact) {
+            longGroup.map { ScreenCenterPin(it, childCenterOnScreenX(it)) }
+        } else {
+            listOf(ScreenCenterPin(pauseBtn, childCenterOnScreenX(pauseBtn)))
+        }
+        val enteringPins = if (targetCompact) {
+            listOf(ScreenCenterPin(pauseBtn, compactPauseCenterX(targetLeft)))
+        } else {
+            // 测量最终长条布局时必须让暂停键退出占位，和落定后的长条布局一致。
+            pauseBtn.visibility = View.GONE
+            longGroup.forEach { it.visibility = View.VISIBLE }
+            longGroupFinalCenterPins(targetLeft, toWidth)
+        }
         pauseBtn.visibility = View.VISIBLE
         longGroup.forEach { it.visibility = View.VISIBLE }
         barFrameAnimating = true
         animatedBarLeft = targetLeft
         animatedCapsuleScreenLeft = null
-        animatedPauseScreenLeft = if (targetCompact) targetLeft else startLeft
-        applyLegacyPauseFlowCompensation(true)
+        // 圆↔长条切换时，长条矩形始终在进入终点或退出起点一侧包住圆形暂停键与文字区。
+        val legacyScreenLeft = if (targetCompact) startLeft else targetLeft
+        animatedLegacyScreenLeft = legacyScreenLeft
+        legacy.translationX = legacyScreenLeft - startLeft
+        // 圆暂停键和长条文字会同时交叉淡化，内容层预留暂停键宽度，
+        // 保证两个文字区在过渡期间也一直拿到最终长条宽度对应的空间，不依赖关闭裁剪。
+        lockLegacyTransitionWidth(legacyLongWidth + barHeight)
+        screenCenterPins = leavingPins + enteringPins
         legacyAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -732,12 +786,8 @@ class ReadAloudControls(
                 val currentWidth = (fromWidth + (toWidth - fromWidth) * p).roundToInt()
                 val currentLeft = startLeft + (targetLeft - startLeft) * p
                 applyAnimatedBarFrame(currentWidth, currentLeft)
-                // 圆暂停键停在进入/退出的固定落点，只让外框两侧边缘伸缩；
-                // 先用当前布局位置估算，布局回调再用重排后的真实 left 校准 padding 偏移。
-                val pauseScreenLeft = if (targetCompact) targetLeft else startLeft
-                animatedPauseScreenLeft = pauseScreenLeft
-                pauseBtn.translationX =
-                    pauseScreenLeft - currentLeft - legacy.left - pauseBtn.left
+                legacy.translationX = legacyScreenLeft - currentLeft
+                applyScreenCenterPins()
                 if (targetCompact) {
                     pauseBtn.alpha = p
                     longGroup.forEach { it.alpha = 1f - p }
@@ -748,26 +798,26 @@ class ReadAloudControls(
             }
             addListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    barFrameAnimating = false
-                    animatedBarLeft = null
-                    animatedCapsuleScreenLeft = null
-                    animatedPauseScreenLeft = null
-                    pauseBtn.translationX = 0f
-                    settleLegacyCompact(targetCompact)
-                    position()
+                    finishLegacyForm(targetCompact)
                 }
                 override fun onAnimationCancel(animation: Animator) {
-                    barFrameAnimating = false
-                    animatedBarLeft = null
-                    animatedCapsuleScreenLeft = null
-                    animatedPauseScreenLeft = null
-                    pauseBtn.translationX = 0f
-                    settleLegacyCompact(targetCompact)
-                    position()
+                    finishLegacyForm(targetCompact)
                 }
             })
             start()
         }
+    }
+
+    private fun finishLegacyForm(targetCompact: Boolean) {
+        barFrameAnimating = false
+        animatedBarLeft = null
+        animatedCapsuleScreenLeft = null
+        animatedLegacyScreenLeft = null
+        legacy.translationX = 0f
+        restoreLegacyMatchParent()
+        clearScreenCenterPins()
+        settleLegacyCompact(targetCompact)
+        position()
     }
 
     /** 收起成圆时把封面从左边 3dp 缝平移到与圆心重合所需的水平位移（px）。 */
@@ -969,13 +1019,67 @@ class ReadAloudControls(
         return (currentWidth - containerWidth).coerceAtLeast(0) / 2f
     }
 
-    /** 暂停键淡入淡出时临时消除它占用的 LinearLayout 宽度，避免两侧文字区位置被挤动。 */
-    private fun applyLegacyPauseFlowCompensation(active: Boolean) {
-        val width = if (active) barHeight.toFloat() else 0f
-        val direction = if (ViewCompat.getLayoutDirection(legacy) == ViewCompat.LAYOUT_DIRECTION_RTL) -1f else 1f
-        binding.llBackToSpeech.translationX = -direction * .75f * width
-        binding.vBarDivider.translationX = -direction * .5f * width
-        binding.llReadFromHere.translationX = -direction * .25f * width
+    /** 当前已经布局完成的长条子控件在父窗口坐标系里的水平中心。 */
+    private fun childCenterOnScreenX(view: View): Float {
+        return bar.x + legacy.x + view.x + view.width / 2f
+    }
+
+    /** 进入形态切换前，按退出态的真实布局采样：圆暂停只采暂停键，长条采三个内部元素。 */
+    private fun captureLegacyFormPins(compact: Boolean): List<ScreenCenterPin> {
+        return if (compact) {
+            listOf(ScreenCenterPin(binding.ivPauseAloud, childCenterOnScreenX(binding.ivPauseAloud)))
+        } else {
+            longGroup.map { ScreenCenterPin(it, childCenterOnScreenX(it)) }
+        }
+    }
+
+    /** 形态过渡每帧/每次重排后，把需要保持不动的元素重新钉回固定屏幕中心。 */
+    private fun applyScreenCenterPins() {
+        if (screenCenterPins.isEmpty()) return
+        val base = bar.x + legacy.x
+        screenCenterPins.forEach { pin ->
+            val view = pin.view
+            view.translationX = pin.centerX - (base + view.left + view.width / 2f)
+        }
+    }
+
+    private fun clearScreenCenterPins() {
+        screenCenterPins.forEach { it.view.translationX = 0f }
+        screenCenterPins = emptyList()
+    }
+
+    /** 单留圆暂停键时，它占满整个正圆外框，最终中心在目标左边界加半个直径处。 */
+    private fun compactPauseCenterX(targetLeft: Float): Float {
+        return targetLeft + barHeight / 2f
+    }
+
+    /**
+     * 长条最终态（暂停键隐藏、两个等权文字区）下三个内部元素的屏幕中心。
+     * 直接按目标宽度跑一次 LinearLayout 的实际测量/布局，兼容字号、RTL、宽度变化后的权重分配。
+     */
+    private fun longGroupFinalCenterPins(targetLeft: Float, targetWidth: Int): List<ScreenCenterPin> {
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(targetWidth, View.MeasureSpec.EXACTLY)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(barHeight, View.MeasureSpec.EXACTLY)
+        legacy.measure(widthSpec, heightSpec)
+        legacy.layout(0, 0, legacy.measuredWidth, legacy.measuredHeight)
+        return longGroup.map { view ->
+            ScreenCenterPin(view, targetLeft + view.left + view.width / 2f)
+        }
+    }
+
+    /** 过渡期间固定长条内容层布局宽度，避免文字区随外框中间宽度重排、依赖裁剪兜底。 */
+    private fun lockLegacyTransitionWidth(width: Int) {
+        legacy.updateLayoutParams<FrameLayout.LayoutParams> {
+            this.width = width
+            this.height = barHeight
+        }
+    }
+
+    private fun restoreLegacyMatchParent() {
+        legacy.updateLayoutParams<FrameLayout.LayoutParams> {
+            this.width = FrameLayout.LayoutParams.MATCH_PARENT
+            this.height = barHeight
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
