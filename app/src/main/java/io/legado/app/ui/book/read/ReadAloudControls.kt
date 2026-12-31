@@ -506,7 +506,14 @@ class ReadAloudControls(
         from.isVisible = true
         to.isVisible = true
         from.alpha = 1f
-        to.alpha = 0f
+        val incomingLong = !immersive && !showPause
+        if (incomingLong) {
+            // 长条进入时两个文字区各自等外框包住自己的实际内容后再淡入，避免整组等到最后才出现。
+            to.alpha = 1f
+            longGroup.forEach { it.alpha = 0f }
+        } else {
+            to.alpha = 0f
+        }
         barFrameAnimating = true
         animatedBarLeft = targetLeft
         // 进入胶囊停在最终落点；退出胶囊停在起始落点。容器自身居中偏移由布局回调按实际 left 扣除。
@@ -522,12 +529,22 @@ class ReadAloudControls(
         animatedLegacyScreenLeft = legacyScreenLeft
         legacy.translationX = legacyScreenLeft - startLeft
         lockLegacyTransitionWidth(legacyTransitionWidth)
+        val targetLongPins = if (incomingLong) {
+            longGroupFinalCenterPins(targetLeft, toWidth)
+        } else {
+            emptyList()
+        }
         screenCenterPins = if (immersive) {
             outgoingLegacyPins
         } else if (showPause) {
             listOf(ScreenCenterPin(binding.ivPauseAloud, compactPauseCenterX(targetLeft)))
         } else {
-            longGroupFinalCenterPins(targetLeft, toWidth)
+            targetLongPins
+        }
+        val incomingLongStarts = if (incomingLong) {
+            longGroupIncomingStarts(startLeft, fromWidth, targetLeft, toWidth)
+        } else {
+            emptyList()
         }
         transitionModeTarget = immersive to showPause
         transitionLegacyTarget = null
@@ -550,7 +567,17 @@ class ReadAloudControls(
                     expandInAlpha(progress)
                 }
                 from.alpha = fromAlpha
-                to.alpha = toAlpha
+                if (incomingLong) {
+                    to.alpha = 1f
+                    longGroup.forEachIndexed { index, view ->
+                        view.alpha = expandInAlpha(
+                            progress,
+                            incomingLongStarts.getOrElse(index) { .82f },
+                        )
+                    }
+                } else {
+                    to.alpha = toAlpha
+                }
                 // 叠加层按钮脱离胶囊容器，alpha 需跟随胶囊组一起淡入淡出；
                 // 退出时从记录的实际透明度开始，收起态保持 0 而不是突然出现。
                 if (immersiveMode) {
@@ -804,13 +831,17 @@ class ReadAloudControls(
         } else {
             listOf(ScreenCenterPin(pauseBtn, childCenterOnScreenX(pauseBtn)))
         }
-        val enteringPins = if (targetCompact) {
-            listOf(ScreenCenterPin(pauseBtn, compactPauseCenterX(targetLeft)))
+        val enteringPins: List<ScreenCenterPin>
+        val incomingLongStarts: List<Float>
+        if (targetCompact) {
+            enteringPins = listOf(ScreenCenterPin(pauseBtn, compactPauseCenterX(targetLeft)))
+            incomingLongStarts = emptyList()
         } else {
             // 测量最终长条布局时必须让暂停键退出占位，和落定后的长条布局一致。
             pauseBtn.visibility = View.GONE
             longGroup.forEach { it.visibility = View.VISIBLE }
-            longGroupFinalCenterPins(targetLeft, toWidth)
+            enteringPins = longGroupFinalCenterPins(targetLeft, toWidth)
+            incomingLongStarts = longGroupIncomingStarts(startLeft, fromWidth, targetLeft, toWidth)
         }
         pauseBtn.visibility = View.VISIBLE
         longGroup.forEach { it.visibility = View.VISIBLE }
@@ -850,8 +881,12 @@ class ReadAloudControls(
                     longGroup.forEach { it.alpha = outAlpha }
                 } else {
                     pauseBtn.alpha = 1f - p
-                    val inAlpha = expandInAlpha(p)
-                    longGroup.forEach { it.alpha = inAlpha }
+                    longGroup.forEachIndexed { index, view ->
+                        view.alpha = expandInAlpha(
+                            p,
+                            incomingLongStarts.getOrElse(index) { .82f },
+                        )
+                    }
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -1127,6 +1162,78 @@ class ReadAloudControls(
         }
     }
 
+    /**
+     * 长条展开进入时，按每个内部元素在最终布局里的实际可见范围，计算外框刚好包住它的进度。
+     * 这样文字不用统一等到 82% 才淡入，也不会在包住之前先露到外框外。
+     */
+    private fun longGroupIncomingStarts(
+        startLeft: Float,
+        fromWidth: Int,
+        targetLeft: Float,
+        targetWidth: Int,
+    ): List<Float> {
+        val startRight = startLeft + fromWidth
+        val targetRight = targetLeft + targetWidth
+
+        fun revealStart(contentLeft: Float, contentRight: Float): Float {
+            val contentScreenLeft = targetLeft + contentLeft
+            val contentScreenRight = targetLeft + contentRight
+            var progress = 0f
+            if (startLeft > contentScreenLeft) {
+                val distance = startLeft - targetLeft
+                if (distance > 0f) {
+                    progress = maxOf(progress, (startLeft - contentScreenLeft) / distance)
+                }
+            }
+            if (startRight < contentScreenRight) {
+                val distance = targetRight - startRight
+                if (distance > 0f) {
+                    progress = maxOf(progress, (contentScreenRight - startRight) / distance)
+                }
+            }
+            return progress.coerceIn(0f, .92f)
+        }
+
+        fun cellRevealStart(cell: ViewGroup, vararg children: View): Float? {
+            if (cell.visibility != View.VISIBLE) return null
+            var left = Float.MAX_VALUE
+            var right = -Float.MAX_VALUE
+            children.forEach { child ->
+                if (child.visibility == View.VISIBLE) {
+                    val childLeft = (cell.left + child.left).toFloat()
+                    val childRight = (cell.left + child.right).toFloat()
+                    if (childLeft < left) left = childLeft
+                    if (childRight > right) right = childRight
+                }
+            }
+            if (left > right) return null
+            return revealStart(left, right)
+        }
+
+        val leftStart = maxOf(
+            cellRevealStart(
+                binding.llBackToSpeech,
+                binding.ivBackToSpeech,
+                binding.tvBackToSpeech,
+            ) ?: .82f,
+            .5f,
+        )
+        val rightStart = maxOf(
+            cellRevealStart(
+                binding.llReadFromHere,
+                binding.ivReadFromHere,
+                binding.tvReadFromHere,
+            ) ?: .82f,
+            .5f,
+        )
+        val dividerStart = maxOf(
+            revealStart(binding.vBarDivider.left.toFloat(), binding.vBarDivider.right.toFloat()),
+            leftStart,
+            rightStart,
+        )
+        return listOf(leftStart, rightStart, dividerStart)
+    }
+
     /** 形态过渡期间固定长条内容层布局宽度，避免文字区随外框中间宽度重排、依赖裁剪兜底。 */
     private fun lockLegacyTransitionWidth(width: Int) {
         legacy.updateLayoutParams<FrameLayout.LayoutParams> {
@@ -1145,9 +1252,10 @@ class ReadAloudControls(
         return smoothAlpha(1f - progress / .35f)
     }
 
-    /** 展开时等外框接近目标宽度再淡入新内容，避免文字/按钮先出现在背景外。 */
-    private fun expandInAlpha(progress: Float): Float {
-        return smoothAlpha((progress - .82f) / .18f)
+    /** 展开时从安全起点开始淡入新内容，避免提前出现在背景外，也避免等到最后才突然出现。 */
+    private fun expandInAlpha(progress: Float, start: Float = .82f): Float {
+        val range = (1f - start).coerceAtLeast(.01f)
+        return smoothAlpha((progress - start) / range)
     }
 
     private fun restoreLegacyMatchParent() {
