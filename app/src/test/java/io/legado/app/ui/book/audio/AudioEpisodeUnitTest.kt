@@ -85,8 +85,8 @@ class AudioEpisodeUnitTest {
         val source = projectFile(
             "src/main/java/io/legado/app/ui/book/audio/AudioPlayActivity.kt"
         ).readText()
-        val upLyric = source.substringAfter("override fun upLyric(lyric: String?)")
-            .substringBefore("override fun upLyricP(position: Int)")
+        val upLyric = source.substringAfter("override fun upLyric(rawLyric: String?)")
+            .substringBefore("private fun currentAudioLyric(): String?")
         val invisible = upLyric.indexOf("lyricViewX.invisible()")
         val layout = upLyric.indexOf("lyricViewX.doOnLayout")
         val widthGuard = upLyric.indexOf("view.width <= 32.dpToPx()")
@@ -108,14 +108,14 @@ class AudioEpisodeUnitTest {
         val source = projectFile(
             "src/main/java/io/legado/app/ui/book/audio/AudioPlayActivity.kt"
         ).readText()
-        val upLyric = source.substringAfter("override fun upLyric(lyric: String?)")
-            .substringBefore("override fun upLyricP(position: Int)")
+        val upLyric = source.substringAfter("override fun upLyric(rawLyric: String?)")
+            .substringBefore("private fun currentAudioLyric(): String?")
         val hide = upLyric.indexOf("lyricViewX.gone()")
         val clearTimeline = upLyric.indexOf("lyricTimes = emptyList()")
         val beginSwitch = upLyric.indexOf("subtitlePager.beginChapterSwitch()")
         val blankLyric = upLyric.indexOf("if (lyric.isNullOrBlank())")
         val background = upLyric.indexOf("withContext(Default)")
-        val parse = upLyric.indexOf("LyricUtil.parseLrc(arrayOf(lyric, null))")
+        val parse = upLyric.indexOf("parseLyricEntries(lyric, identity)")
         // 过期结果和空歌词是两条独立分支：先丢弃过期结果，再判断本章是否真的没有时间轴
         val stale = upLyric.indexOf("if (oldLyric != lyric) return@launch")
         val emptyParsed = upLyric.indexOf("if (lyricEntries.isNullOrEmpty())")
@@ -141,6 +141,34 @@ class AudioEpisodeUnitTest {
         assertEquals(3, upLyric.countOccurrences("subtitlePager.endChapterSwitch()"))
         assertEquals(3, upLyric.countOccurrences("subtitlePager.setSubtitles("))
         assertTrue(upLyric.contains("setLabel(\"\")"))
+    }
+
+    @Test
+    fun cachedLyricPreapplyChecksBookChapterAndReusesBackgroundParse() {
+        val source = projectFile(
+            "src/main/java/io/legado/app/ui/book/audio/AudioPlayActivity.kt"
+        ).readText()
+        val identity = source.substringAfter("private fun lyricIdentity()")
+            .substringBefore("private fun preapplyCachedLyric(")
+        assertTrue("cached lyric must verify chapter belongs to current book",
+            identity.contains("chapter.bookUrl != bookUrl"))
+
+        val preapply = source.substringAfter("private fun preapplyCachedLyric(")
+            .substringBefore("private suspend fun parseLyricEntries(")
+        assertTrue("preapply must resolve book+chapter identity",
+            preapply.contains("lyricIdentity()"))
+        assertTrue("preapply must not parse lyrics on the main thread",
+            !preapply.contains("LyricUtil.parseLrc"))
+        assertTrue("preapply must only consume ready cached entries",
+            preapply.contains("LyricParseCacheStore.last"))
+
+        val parse = source.substringAfter("private suspend fun parseLyricEntries(")
+            .substringBefore("private fun clearPreappliedSubtitles()")
+        assertTrue("parse must reuse one cached result per book+chapter",
+            parse.contains("lyricParseMutex.withLock") &&
+                parse.contains("LyricParseCacheStore.store("))
+        assertTrue("parse must run the actual LRC parser in background",
+            parse.contains("LyricUtil.parseLrc(arrayOf(lyric, null))"))
     }
 
     private fun String.countOccurrences(part: String): Int =

@@ -69,6 +69,8 @@ import io.legado.app.utils.visible
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.Dispatchers.Default
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import splitties.views.onLongClick
 import java.util.Locale
@@ -112,6 +114,9 @@ class AudioPlayActivity :
     private var oldLyric: String? = null
     /** 歌词加载代际：丢弃过期异步解析结果，避免换章/多路径回调竞争导致字幕空白。 */
     private var lyricLoadGeneration = 0
+    /** 预热字幕对应的书+章身份；书或章变化后需清掉预填的分页列表。 */
+    private var preappliedLyricKey: String? = null
+    private val lyricParseMutex = Mutex()
     private var coverRotationController: CoverRotationController? = null
     private var menuCustomBtn: MenuItem? = null
     private var pendingAudioCacheAction: (() -> Unit)? = null
@@ -586,11 +591,17 @@ class AudioPlayActivity :
         // 入口先清洗：源把“无字幕”写成空串或字面量 "null" 时，一律按无歌词处理，
         // 不把 "null" 传给第三方歌词库，也不进字幕列表。
         val lyric = normalizeLyric(rawLyric)
+        val identity = lyricIdentity()
+        // 预热时书/章可能尚未对齐（resetData 先换书、后换章）；身份一变立刻清掉预填的分页列表
+        if (preappliedLyricKey != null && preappliedLyricKey != identity) {
+            clearPreappliedSubtitles()
+        }
         // 重复上报同一份歌词不推进代际，避免把正在解析中的那次结果误丢掉
         if (oldLyric == lyric) {
-            // 无字幕状态恢复前台时会再次上报 null：即使跳过重复解析，也要继续保证旧时间线已清空且隐藏
+            // 无字幕状态恢复前台时会再次上报 null：即使跳过重复解析，也要保证旧时间线与预热残留都被清空
             if (lyric == null) {
                 clearLyricViewTimeline()
+                clearPreappliedSubtitles()
             }
             return
         }
@@ -604,14 +615,16 @@ class AudioPlayActivity :
         subtitlePager.beginChapterSwitch()
         if (lyric.isNullOrBlank()) {
             clearLyricViewTimeline()
+            preappliedLyricKey = null
             subtitlePager.setSubtitles(emptyList())
             subtitlePager.endChapterSwitch()
             return
         }
         lifecycleScope.launch {
             // Sources may return only LRC metadata when no subtitles are available.
+            // 按书+章复用后台已解析的结果，避免主线程解析和同文本重复解析。
             val parsed = withContext(Default) {
-                LyricUtil.parseLrc(arrayOf(lyric, null))
+                parseLyricEntries(lyric, identity)
             }
             // 结果已过期：新的换章流程会自己收尾
             if (generation != lyricLoadGeneration) return@launch
@@ -622,10 +635,12 @@ class AudioPlayActivity :
             // 本章没有时间轴：这时才退回封面页
             if (lyricEntries.isNullOrEmpty()) {
                 clearLyricViewTimeline()
+                preappliedLyricKey = null
                 subtitlePager.setSubtitles(emptyList())
                 subtitlePager.endChapterSwitch()
                 return@launch
             }
+            preappliedLyricKey = null
             lyricTimes = lyricEntries.map(LyricEntry::time)
             subtitlePager.setSubtitles(lyricEntries.map(LyricEntry::text))
             subtitlePager.endChapterSwitch()
@@ -666,20 +681,67 @@ class AudioPlayActivity :
         normalizeLyric(AudioPlay.durChapter?.getVariable("lyric"))
             ?: normalizeLyric(AudioPlay.durLyric)
 
+    /** 书+章联合身份：只有当前章确实属于当前书时才允许预热，避免 resetData 中间态带入上一本书的字幕。 */
+    private fun lyricIdentity(): String? {
+        val bookUrl = AudioPlay.book?.bookUrl ?: return null
+        val chapter = AudioPlay.durChapter ?: return null
+        if (chapter.bookUrl != bookUrl) return null
+        return "$bookUrl|${chapter.url}|${chapter.index}"
+    }
+
     /**
-     * 已经有有效缓存歌词时，在首次质感布局前把解析结果填进字幕分页器。
-     * 仅用于页面初次进入且尚未开始任何歌词加载；正常换章/异步回填仍走 upLyric 原链路与过渡动画。
+     * 已经有有效缓存歌词时，在首次质感布局前把已就绪的解析结果填进字幕分页器。
+     * 主线程只消费后台按书+章准备好的缓存，绝不解析长歌词；缓存未就绪时后台预解析一次，
+     * 供首帧与 upLyric 复用。正常换章/异步回填仍走 upLyric 原链路与过渡动画。
      */
     private fun preapplyCachedLyric(lyric: String?) {
         if (lyric == null || oldLyric != null || lyricLoadGeneration != 0 ||
             subtitlePager.hasSubtitleLines
         ) return
-        val entries = runCatching {
-            LyricUtil.parseLrc(arrayOf(lyric, null))
-        }.getOrNull().orEmpty().filter { !isBlankLyricText(it.text) }
-        if (entries.isEmpty()) return
-        lyricTimes = entries.map(LyricEntry::time)
-        subtitlePager.setSubtitles(entries.map(LyricEntry::text))
+        val identity = lyricIdentity() ?: return
+        val cached = LyricParseCacheStore.last?.takeIf {
+            it.identity == identity && it.raw == lyric
+        }
+        if (cached == null) {
+            lifecycleScope.launch(Default) {
+                parseLyricEntries(lyric, identity)
+            }
+            return
+        }
+        if (cached.entries.isEmpty()) return
+        preappliedLyricKey = identity
+        lyricTimes = cached.entries.map(LyricEntry::time)
+        subtitlePager.setSubtitles(cached.entries.map(LyricEntry::text))
+    }
+
+    /** 后台按书+章解析一次并缓存；并发/多路径回调复用同一份结果。 */
+    private suspend fun parseLyricEntries(lyric: String, identity: String?): List<LyricEntry> {
+        if (identity == null) {
+            return LyricUtil.parseLrc(arrayOf(lyric, null))
+                .orEmpty().filter { !isBlankLyricText(it.text) }
+        }
+        LyricParseCacheStore.last?.let {
+            if (it.identity == identity && it.raw == lyric) return it.entries
+        }
+        return lyricParseMutex.withLock {
+            val hit = LyricParseCacheStore.last
+            if (hit != null && hit.identity == identity && hit.raw == lyric) {
+                hit.entries
+            } else {
+                val entries = LyricUtil.parseLrc(arrayOf(lyric, null))
+                    .orEmpty().filter { !isBlankLyricText(it.text) }
+                LyricParseCacheStore.store(ParsedLyricCache(identity, lyric, entries))
+                entries
+            }
+        }
+    }
+
+    /** 清掉预热写入的分页列表与身份标记，避免空回调或换书换章后残留旧字幕。 */
+    private fun clearPreappliedSubtitles() {
+        if (preappliedLyricKey == null && !subtitlePager.hasSubtitleLines) return
+        preappliedLyricKey = null
+        lyricTimes = emptyList()
+        subtitlePager.setSubtitles(emptyList())
     }
 
     /** 无字幕或解析为空时同步清空 LyricViewX 的旧时间线，避免恢复/切皮肤时旧字幕回显。 */
@@ -983,6 +1045,23 @@ class AudioPlayActivity :
 
 private val lrcTimeRegex = Regex("\\[\\d{1,2}:\\d{2}(?:[.:]\\d{1,3})?\\]")
 private val invalidLyricLiterals = setOf("null", "nil", "none", "undefined")
+
+private data class ParsedLyricCache(
+    val identity: String,
+    val raw: String,
+    val entries: List<LyricEntry>,
+)
+
+/** 进程级解析缓存：同一书+章+歌词文本只解析一次，重进页面首帧即可直接预热。 */
+private object LyricParseCacheStore {
+    @Volatile
+    var last: ParsedLyricCache? = null
+        private set
+
+    fun store(cache: ParsedLyricCache) {
+        last = cache
+    }
+}
 
 internal fun ActivityAudioPlayBinding.fitPlaybackControls(isQuality: () -> Boolean) {
     val icons = listOf(ivTimer, ivSkipPrevious, ivSkipNext, ivPlayMode, ivChapter)
