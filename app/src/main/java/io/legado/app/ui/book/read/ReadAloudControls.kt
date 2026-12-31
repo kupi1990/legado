@@ -553,10 +553,16 @@ class ReadAloudControls(
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 val progress = it.animatedValue as Float
+                val rawProgress = (it.currentPlayTime.toFloat() / it.duration.coerceAtLeast(1L))
+                    .coerceIn(0f, 1f)
                 val shrinking = toWidth < fromWidth
                 // 收缩时旧内容先淡掉，避免外框已经缩进去、字还留在框外；
                 // 展开时新内容等外框接近目标宽度后再淡入，避免提前出现在背景范围外。
-                val fromAlpha = if (shrinking) {
+                // 胶囊→长条这段展开过渡里，让旧胶囊和叠加按钮提前淡出，
+                // 避免播放/X 图标留在展开后的长条中心形成残影；
+                // 其他方向（进入胶囊、胶囊→圆形暂停）保持原逻辑。
+                val exitingCapsuleToLong = exitingCapsule && !showPause
+                val fromAlpha = if (shrinking || exitingCapsuleToLong) {
                     shrinkOutAlpha(progress)
                 } else {
                     1f - progress
@@ -570,8 +576,11 @@ class ReadAloudControls(
                 if (incomingLong) {
                     to.alpha = 1f
                     longGroup.forEachIndexed { index, view ->
-                        view.alpha = expandInAlpha(
-                            progress,
+                        // 胶囊→长条的文字淡入改用未减速的真实时间进度：
+                        // 原先进度经过 DecelerateInterpolator，后段很快接近 1，导致安全起点后的
+                        // 淡入被压缩在很短时间内；这里只调整透明度时间分布，不改外框几何动画。
+                        view.alpha = expandInAlphaByRawTime(
+                            rawProgress,
                             incomingLongStarts.getOrElse(index) { .82f },
                         )
                     }
@@ -945,6 +954,9 @@ class ReadAloudControls(
         val curPauseLeft = coverStart + capsuleCoverSize + curGap
         val curStopLeft = curPauseLeft + curButtonW + curGap
         val btnScale = progress.coerceAtLeast(0f)
+        // 图标透明只改 alpha 曲线：平方后更早变淡，避免收缩前半段仍像全黑；
+        // 缩放仍单独使用 progress，不改展开/收缩动画。
+        val btnAlpha = progress.coerceIn(0f, 1f).let { it * it }
         binding.ivCapsulePause.visibility = if (settleCollapsed) View.GONE else View.VISIBLE
         binding.ivCapsuleStop.visibility = if (settleCollapsed) View.GONE else View.VISIBLE
         if (settleCollapsed) {
@@ -957,14 +969,14 @@ class ReadAloudControls(
             }
         } else {
             binding.ivCapsulePause.apply {
-                alpha = progress
+                alpha = btnAlpha
                 isClickable = progress > .5f
                 translationX = (curPauseLeft - pauseLeftFull).toFloat()
                 scaleX = btnScale
                 scaleY = btnScale
             }
             binding.ivCapsuleStop.apply {
-                alpha = progress
+                alpha = btnAlpha
                 isClickable = progress > .5f
                 translationX = (curStopLeft - stopLeftFull).toFloat()
                 scaleX = btnScale
@@ -1256,6 +1268,18 @@ class ReadAloudControls(
     private fun expandInAlpha(progress: Float, start: Float = .82f): Float {
         val range = (1f - start).coerceAtLeast(.01f)
         return smoothAlpha((progress - start) / range)
+    }
+
+    /**
+     * 胶囊→长条的文字淡入按原始时间进度计算。
+     * DecelerateInterpolator 的进度是 1-(1-t)^2，先把几何进度起点换算回原始时间起点，
+     * 再在剩余时间内平滑淡入，避免文字集中在外框动画尾部突然出现。
+     */
+    private fun expandInAlphaByRawTime(rawProgress: Float, startProgress: Float): Float {
+        val remaining = (1f - startProgress).coerceIn(0f, 1f)
+        val startRaw = 1f - kotlin.math.sqrt(remaining)
+        val range = (1f - startRaw).coerceAtLeast(.01f)
+        return smoothAlpha((rawProgress - startRaw) / range)
     }
 
     private fun restoreLegacyMatchParent() {
