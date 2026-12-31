@@ -516,6 +516,9 @@ class ReadAloudControls(
         }
         barFrameAnimating = true
         animatedBarLeft = targetLeft
+        // 形态过渡期间临时裁剪子控件：内容可提前淡入/延后淡出，超出外框的部分由裁剪挡住，
+        // 不再只能靠「完全包住才淡入」和「35% 就淡光」兜底；落定后恢复 false 容纳质感封面放大。
+        bar.clipChildren = true
         // 进入胶囊停在最终落点；退出胶囊停在起始落点。容器自身居中偏移由布局回调按实际 left 扣除。
         animatedCapsuleScreenLeft = if (immersive) targetLeft else startLeft
         // 过渡期间让长条内容层按目标/退出形态的完整宽度布局，不随外框中间宽度压缩；
@@ -559,7 +562,8 @@ class ReadAloudControls(
                 // 收缩时旧内容先淡掉，避免外框已经缩进去、字还留在框外；
                 // 展开时新内容等外框接近目标宽度后再淡入，避免提前出现在背景范围外。
                 val fromAlpha = if (shrinking) {
-                    shrinkOutAlpha(progress)
+                    // 长条→胶囊时延后长条内容淡出，与胶囊淡入交叉，消除中间空框
+                    if (immersive) smoothAlpha(1f - progress / .55f) else shrinkOutAlpha(progress)
                 } else {
                     1f - progress
                 }
@@ -608,10 +612,13 @@ class ReadAloudControls(
                 // 内部封面/暂停/X 不随宽度动画滑动，也不做整组缩放。
                 val capsuleScreenLeft = if (immersiveMode) targetLeft else startLeft
                 val capsuleRawLeft = capsuleLayoutLeft(currentWidth)
-                capsule.translationX = capsuleScreenLeft - currentLeft - capsuleRawLeft
+                val capsuleTx = capsuleScreenLeft - currentLeft - capsuleRawLeft
+                capsule.translationX = capsuleTx
                 if (immersiveMode) {
-                    binding.ivCapsulePause.translationX = targetLeft - currentLeft
-                    binding.ivCapsuleStop.translationX = targetLeft - currentLeft
+                    // 叠加层按钮与胶囊容器同步跟随外框左边界收拢，不再钉死在最终屏幕位置，
+                    // 避免「按钮早已就位、只有外框两侧往里收」的割裂感。
+                    binding.ivCapsulePause.translationX = capsuleTx
+                    binding.ivCapsuleStop.translationX = capsuleTx
                 } else {
                     binding.ivCapsulePause.translationX = exitPauseTx + startLeft - currentLeft
                     binding.ivCapsuleStop.translationX = exitStopTx + startLeft - currentLeft
@@ -633,6 +640,7 @@ class ReadAloudControls(
 
     private fun finishSwitchMode(showPause: Boolean) {
         barFrameAnimating = false
+        bar.clipChildren = false
         animatedBarLeft = null
         animatedCapsuleScreenLeft = null
         animatedLegacyScreenLeft = null
@@ -1207,7 +1215,7 @@ class ReadAloudControls(
                     progress = maxOf(progress, (contentScreenRight - startRight) / distance)
                 }
             }
-            return progress.coerceIn(0f, .92f)
+            return progress.coerceIn(0f, .70f)
         }
 
         fun cellRevealStart(cell: ViewGroup, vararg children: View): Float? {
@@ -1223,7 +1231,10 @@ class ReadAloudControls(
                 }
             }
             if (left > right) return null
-            return revealStart(left, right)
+            // 只要求外框包住内容中间 60%，边缘由过渡期 clipChildren 裁掉，
+            // 让字项随外框展开逐步露出，而不是等外框几乎停住才在末尾冒出来。
+            val inset = (right - left) * .2f
+            return revealStart(left + inset, right - inset)
         }
 
         val leftStart = maxOf(
@@ -1231,16 +1242,16 @@ class ReadAloudControls(
                 binding.llBackToSpeech,
                 binding.ivBackToSpeech,
                 binding.tvBackToSpeech,
-            ) ?: .82f,
-            .5f,
+            ) ?: .70f,
+            .3f,
         )
         val rightStart = maxOf(
             cellRevealStart(
                 binding.llReadFromHere,
                 binding.ivReadFromHere,
                 binding.tvReadFromHere,
-            ) ?: .82f,
-            .5f,
+            ) ?: .70f,
+            .3f,
         )
         val dividerStart = maxOf(
             revealStart(binding.vBarDivider.left.toFloat(), binding.vBarDivider.right.toFloat()),
