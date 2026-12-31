@@ -558,14 +558,18 @@ class ReadAloudControls(
                 val shrinking = toWidth < fromWidth
                 // 收缩时旧内容先淡掉，避免外框已经缩进去、字还留在框外；
                 // 展开时新内容等外框接近目标宽度后再淡入，避免提前出现在背景范围外。
-                // 胶囊→长条这段展开过渡里，让旧胶囊和叠加按钮提前淡出，
-                // 避免播放/X 图标留在展开后的长条中心形成残影；
-                // 其他方向（进入胶囊、胶囊→圆形暂停）保持原逻辑。
-                val exitingCapsuleToLong = exitingCapsule && !showPause
-                val fromAlpha = if (shrinking || exitingCapsuleToLong) {
+                val fromAlpha = if (shrinking) {
                     shrinkOutAlpha(progress)
                 } else {
                     1f - progress
+                }
+                // 仅胶囊→长条时让叠加的播放/X 图标提前淡出，避免停在长条中心形成残影；
+                // 封面所在的胶囊容器仍按原来的 fromAlpha 淡出，不跟着提前消失。
+                val exitingCapsuleToLong = exitingCapsule && !showPause
+                val exitButtonAlpha = if (exitingCapsuleToLong) {
+                    shrinkOutAlpha(progress)
+                } else {
+                    fromAlpha
                 }
                 val toAlpha = if (shrinking) {
                     progress
@@ -593,8 +597,8 @@ class ReadAloudControls(
                     binding.ivCapsulePause.alpha = toAlpha
                     binding.ivCapsuleStop.alpha = toAlpha
                 } else {
-                    binding.ivCapsulePause.alpha = exitPauseAlpha * fromAlpha
-                    binding.ivCapsuleStop.alpha = exitStopAlpha * fromAlpha
+                    binding.ivCapsulePause.alpha = exitPauseAlpha * exitButtonAlpha
+                    binding.ivCapsuleStop.alpha = exitStopAlpha * exitButtonAlpha
                 }
                 val currentWidth = (fromWidth + (toWidth - fromWidth) * progress).roundToInt()
                 val currentLeft = startLeft + (targetLeft - startLeft) * progress

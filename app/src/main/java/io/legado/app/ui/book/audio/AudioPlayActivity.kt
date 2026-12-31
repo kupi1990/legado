@@ -172,8 +172,9 @@ class AudioPlayActivity :
         AudioPlay.register(this)
         viewModel.titleData.observe(this) { name ->
             binding.titleBar.title = name
-            val lyric = normalizeLyric(AudioPlay.durChapter?.getVariable("lyric"))
-                ?: normalizeLyric(AudioPlay.durLyric)
+            val lyric = currentAudioLyric()
+            // 已有缓存歌词时先按有字幕状态布局首帧，避免入场无字幕→有字幕的封面位移
+            preapplyCachedLyric(lyric)
             upLyric(lyric)
         }
         viewModel.coverData.observe(this) {
@@ -491,6 +492,12 @@ class AudioPlayActivity :
         qualityUi.onTimerRefresh = { upTimerText() }
         qualityUi.playModeResId = AudioPlay.playMode.iconRes
         qualityUi.init()
+        // 从已有播放会话重进同一本书时 AudioPlay 可能已持有歌词，首帧前先预热字幕列表；
+        // 请求的是另一本书时等 titleData 回调更新 AudioPlay 后再预热，避免带入上一本的旧歌词
+        val requestedBookUrl = intent.getStringExtra("bookUrl")
+        if (requestedBookUrl.isNullOrBlank() || requestedBookUrl == AudioPlay.book?.bookUrl) {
+            preapplyCachedLyric(currentAudioLyric())
+        }
         coverRotationController = CoverRotationController(
             subtitlePager.coverBinding.ivCover,
             isPlaying = { AudioPlay.status == Status.PLAY },
@@ -654,6 +661,27 @@ class AudioPlayActivity :
             lyricViewX.doOnLayout(::loadLyricWhenWide)
         }
     }
+
+    private fun currentAudioLyric(): String? =
+        normalizeLyric(AudioPlay.durChapter?.getVariable("lyric"))
+            ?: normalizeLyric(AudioPlay.durLyric)
+
+    /**
+     * 已经有有效缓存歌词时，在首次质感布局前把解析结果填进字幕分页器。
+     * 仅用于页面初次进入且尚未开始任何歌词加载；正常换章/异步回填仍走 upLyric 原链路与过渡动画。
+     */
+    private fun preapplyCachedLyric(lyric: String?) {
+        if (lyric == null || oldLyric != null || lyricLoadGeneration != 0 ||
+            subtitlePager.hasSubtitleLines
+        ) return
+        val entries = runCatching {
+            LyricUtil.parseLrc(arrayOf(lyric, null))
+        }.getOrNull().orEmpty().filter { !isBlankLyricText(it.text) }
+        if (entries.isEmpty()) return
+        lyricTimes = entries.map(LyricEntry::time)
+        subtitlePager.setSubtitles(entries.map(LyricEntry::text))
+    }
+
     /** 无字幕或解析为空时同步清空 LyricViewX 的旧时间线，避免恢复/切皮肤时旧字幕回显。 */
     private fun clearLyricViewTimeline() {
         lyricTimes = emptyList()
