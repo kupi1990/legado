@@ -94,6 +94,9 @@ class ReadAloudControls(
     /** 形态过渡期间需要固定在指定屏幕中心点的长条元素（文字区/分隔线/圆暂停键）。 */
     private data class ScreenCenterPin(val view: View, val centerX: Float)
     private var screenCenterPins: List<ScreenCenterPin> = emptyList()
+    /** 正在运行的切换动画目标：用于忽略朗读状态重复刷新对几何与固定元素的覆盖。 */
+    private var transitionModeTarget: Pair<Boolean, Boolean>? = null
+    private var transitionLegacyTarget: Boolean? = null
     private var collapseAnimator: ValueAnimator? = null
     private var returnCoverAnimator: ValueAnimator? = null
     private var returnCoverWaiting = false
@@ -287,17 +290,32 @@ class ReadAloudControls(
             return
         }
         if (immersive) loadCapsuleCover()
-        val oldBarWidth = barWidth
-        binding.ivPauseAloud.isVisible = showPause
-        binding.llBackToSpeech.isVisible = !showPause
-        binding.llReadFromHere.isVisible = !showPause
-        binding.vBarDivider.isVisible = !showPause
+        // 播放/暂停图标始终跟随服务状态，即使正在做形态过渡也不能漏掉状态刷新。
         val iconRes = if (BaseReadAloudService.pause) R.drawable.ic_play_24dp else R.drawable.ic_pause_24dp
         val descRes = if (BaseReadAloudService.pause) R.string.resume else R.string.pause
         binding.ivPauseAloud.setImageResource(iconRes)
         binding.ivPauseAloud.contentDescription = context.getString(descRes)
         binding.ivCapsulePause.setImageResource(iconRes)
         binding.ivCapsulePause.contentDescription = context.getString(descRes)
+        // 动画期间朗读状态/菜单收起等会重复触发 update()；目标形态没变时直接保留当前动画状态，
+        // 不能让 updateSize(false) 和 settleLegacyCompact() 清掉内容层宽度与固定点。
+        val runningModeTarget = transitionModeTarget
+        val runningLegacyTarget = transitionLegacyTarget
+        val sameRunningTarget = barFrameAnimating && (
+            runningModeTarget?.let { it.first == immersive && it.second == showPause } == true ||
+                (!immersive && runningLegacyTarget?.let { it == showPause } == true)
+            )
+        if (sameRunningTarget) return
+        // 目标形态确实变了：先按原动画收尾，再按新目标重新布局，避免两条动画同时改同一组属性。
+        if (barFrameAnimating) {
+            if (transitionModeTarget != null) modeAnimator?.cancel()
+            if (transitionLegacyTarget != null) legacyAnimator?.cancel()
+        }
+        val oldBarWidth = barWidth
+        binding.ivPauseAloud.isVisible = showPause
+        binding.llBackToSpeech.isVisible = !showPause
+        binding.llReadFromHere.isVisible = !showPause
+        binding.vBarDivider.isVisible = !showPause
         val background = context.bottomBackground
         // The light theme's default text color is translucent. Only fade the control surface.
         val foreground = ColorUtils.withAlpha(context.getPrimaryTextColor(ColorUtils.isColorLight(background)), 1f)
@@ -474,9 +492,13 @@ class ReadAloudControls(
             binding.ivCapsuleStop.scaleY = 1f
             binding.ivCapsulePause.translationX = 0f
             binding.ivCapsuleStop.translationX = 0f
+            binding.ivCapsulePause.alpha = 0f
+            binding.ivCapsuleStop.alpha = 0f
         }
         from.isVisible = true
         to.isVisible = true
+        from.alpha = 1f
+        to.alpha = 0f
         barFrameAnimating = true
         animatedBarLeft = targetLeft
         // 进入胶囊停在最终落点；退出胶囊停在起始落点。容器自身居中偏移由布局回调按实际 left 扣除。
@@ -499,21 +521,36 @@ class ReadAloudControls(
         } else {
             longGroupFinalCenterPins(targetLeft, toWidth)
         }
+        transitionModeTarget = immersive to showPause
+        transitionLegacyTarget = null
         modeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
             addUpdateListener {
                 val progress = it.animatedValue as Float
-                from.alpha = 1f - progress
-                to.alpha = progress
+                val shrinking = toWidth < fromWidth
+                // 收缩时旧内容先淡掉，避免外框已经缩进去、字还留在框外；
+                // 展开时新内容等外框接近目标宽度后再淡入，避免提前出现在背景范围外。
+                val fromAlpha = if (shrinking) {
+                    shrinkOutAlpha(progress)
+                } else {
+                    1f - progress
+                }
+                val toAlpha = if (shrinking) {
+                    progress
+                } else {
+                    expandInAlpha(progress)
+                }
+                from.alpha = fromAlpha
+                to.alpha = toAlpha
                 // 叠加层按钮脱离胶囊容器，alpha 需跟随胶囊组一起淡入淡出；
                 // 退出时从记录的实际透明度开始，收起态保持 0 而不是突然出现。
                 if (immersiveMode) {
-                    binding.ivCapsulePause.alpha = progress
-                    binding.ivCapsuleStop.alpha = progress
+                    binding.ivCapsulePause.alpha = toAlpha
+                    binding.ivCapsuleStop.alpha = toAlpha
                 } else {
-                    binding.ivCapsulePause.alpha = exitPauseAlpha * (1f - progress)
-                    binding.ivCapsuleStop.alpha = exitStopAlpha * (1f - progress)
+                    binding.ivCapsulePause.alpha = exitPauseAlpha * fromAlpha
+                    binding.ivCapsuleStop.alpha = exitStopAlpha * fromAlpha
                 }
                 val currentWidth = (fromWidth + (toWidth - fromWidth) * progress).roundToInt()
                 val currentLeft = startLeft + (targetLeft - startLeft) * progress
@@ -551,6 +588,8 @@ class ReadAloudControls(
         animatedBarLeft = null
         animatedCapsuleScreenLeft = null
         animatedLegacyScreenLeft = null
+        transitionModeTarget = null
+        transitionLegacyTarget = null
         legacy.translationX = 0f
         restoreLegacyMatchParent()
         clearScreenCenterPins()
@@ -767,6 +806,13 @@ class ReadAloudControls(
         }
         pauseBtn.visibility = View.VISIBLE
         longGroup.forEach { it.visibility = View.VISIBLE }
+        if (targetCompact) {
+            pauseBtn.alpha = 0f
+            longGroup.forEach { it.alpha = 1f }
+        } else {
+            pauseBtn.alpha = 1f
+            longGroup.forEach { it.alpha = 0f }
+        }
         barFrameAnimating = true
         animatedBarLeft = targetLeft
         animatedCapsuleScreenLeft = null
@@ -778,6 +824,8 @@ class ReadAloudControls(
         // 保证两个文字区在过渡期间也一直拿到最终长条宽度对应的空间，不依赖关闭裁剪。
         lockLegacyTransitionWidth(legacyLongWidth + barHeight)
         screenCenterPins = leavingPins + enteringPins
+        transitionLegacyTarget = targetCompact
+        transitionModeTarget = null
         legacyAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -790,10 +838,12 @@ class ReadAloudControls(
                 applyScreenCenterPins()
                 if (targetCompact) {
                     pauseBtn.alpha = p
-                    longGroup.forEach { it.alpha = 1f - p }
+                    val outAlpha = shrinkOutAlpha(p)
+                    longGroup.forEach { it.alpha = outAlpha }
                 } else {
                     pauseBtn.alpha = 1f - p
-                    longGroup.forEach { it.alpha = p }
+                    val inAlpha = expandInAlpha(p)
+                    longGroup.forEach { it.alpha = inAlpha }
                 }
             }
             addListener(object : AnimatorListenerAdapter() {
@@ -813,6 +863,8 @@ class ReadAloudControls(
         animatedBarLeft = null
         animatedCapsuleScreenLeft = null
         animatedLegacyScreenLeft = null
+        transitionModeTarget = null
+        transitionLegacyTarget = null
         legacy.translationX = 0f
         restoreLegacyMatchParent()
         clearScreenCenterPins()
@@ -1067,12 +1119,27 @@ class ReadAloudControls(
         }
     }
 
-    /** 过渡期间固定长条内容层布局宽度，避免文字区随外框中间宽度重排、依赖裁剪兜底。 */
+    /** 形态过渡期间固定长条内容层布局宽度，避免文字区随外框中间宽度重排、依赖裁剪兜底。 */
     private fun lockLegacyTransitionWidth(width: Int) {
         legacy.updateLayoutParams<FrameLayout.LayoutParams> {
             this.width = width
             this.height = barHeight
         }
+    }
+
+    private fun smoothAlpha(value: Float): Float {
+        val t = value.coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /** 收缩时让即将被外框甩在后面的旧内容提前淡出。 */
+    private fun shrinkOutAlpha(progress: Float): Float {
+        return smoothAlpha(1f - progress / .35f)
+    }
+
+    /** 展开时等外框接近目标宽度再淡入新内容，避免文字/按钮先出现在背景外。 */
+    private fun expandInAlpha(progress: Float): Float {
+        return smoothAlpha((progress - .82f) / .18f)
     }
 
     private fun restoreLegacyMatchParent() {
