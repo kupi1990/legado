@@ -213,8 +213,11 @@ class ReadAloudControls(
         if (key == PreferKey.coverRotation) {
             capsuleRotation.sync()
         } else if (key == PreferKey.qualityVisual) {
-            // 质感开关切换时立即重刷胶囊底色/描边/阴影，无需等下一次 update
-            applyCapsuleStyle()
+            // 质感开关切换时立即重刷长条/胶囊底色、描边、阴影和透明度，无需等下一次 update
+            applyControlStyle(immersiveMode)
+        } else if (key == PreferKey.readAloudControlsOpacity) {
+            applyControlStyle(immersiveMode)
+            reveal()
         } else if (key == PreferKey.readAloudDragSeek || key?.startsWith("readAloudControls") == true) {
             if (key != PreferKey.readAloudControlsX && key != PreferKey.readAloudControlsY) reveal()
             else position()
@@ -225,20 +228,25 @@ class ReadAloudControls(
     private val capsuleSurface: Int
         get() = if (AppConfig.isNightTheme) 0xFF1B2020.toInt() else 0xFFF2F2F7.toInt()
 
-    /** 质感视效开启时：胶囊整体用定死的中性底色 + MD3 柔和阴影；封面外圈保持原样，不加边框。 */
-    private fun applyCapsuleStyle() {
+    /**
+     * 统一应用长条/胶囊样式：
+     * 质感开启用新 UI（中性底色 + 阴影、无描边），关闭用老 UI（跟随页面底色 + 描边）；
+     * 两种模式的长条都遵守透明度偏好，胶囊的透明度由收起进度控制。
+     */
+    private fun applyControlStyle(immersive: Boolean) {
         val quality = AppConfig.qualityVisual
+        val opacityPercent = prefs.getInt(PreferKey.readAloudControlsOpacity, 90).coerceIn(0, 100)
+        capsuleOpacity = opacityPercent / 100f
+        val background = context.bottomBackground
+        // The light theme's default text color is translucent. Only fade the control surface.
+        val foreground = ColorUtils.withAlpha(
+            context.getPrimaryTextColor(ColorUtils.isColorLight(background)), 1f
+        )
         if (quality) {
-            // 长条和胶囊统一使用胶囊底色 + 8dp 阴影；长条继续遵守透明度设置，胶囊由收起动画控制 alpha
-            val surface = if (immersiveMode) {
-                capsuleSurface
-            } else {
-                ColorUtils.withAlpha(capsuleSurface, capsuleOpacity)
-            }
             bar.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 24.dpToPx().toFloat()
-                setColor(surface)
+                setColor(capsuleSurface)
             }
             bar.outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -249,16 +257,47 @@ class ReadAloudControls(
             ViewCompat.setElevation(bar, 8.dpToPx().toFloat())
             binding.ivCapsuleCover.borderWidth = 0
         } else {
+            // 老 UI：先恢复原始圆角背景，再由统一样式按页面底色、透明度和描边着色
             bar.background = ContextCompat.getDrawable(context, R.drawable.bg_read_aloud_float_bar)
             bar.outlineProvider = null
+            bar.clipToOutline = false
             ViewCompat.setElevation(bar, 0f)
-            // 常驻胶囊封面不描边（学 master 原生）；不设描边宽度即不画默认黑圈
             binding.ivCapsuleCover.borderWidth = 0
+        }
+        applyReadAloudControlStyle(
+            bar,
+            listOf(
+                binding.ivPauseAloud,
+                binding.ivCapsulePause,
+                binding.ivCapsuleStop,
+                binding.ivBackToSpeech,
+                binding.ivReadFromHere,
+            ),
+            listOf(binding.tvBackToSpeech, binding.tvReadFromHere),
+            binding.vBarDivider,
+            background, foreground,
+            opacityPercent,
+            if (quality) 0 else 1.dpToPx(),
+            AppConfig.isEInkMode,
+        )
+        val cornerRadius = if (barHeight > 0) barHeight / 2f else 24.dpToPx().toFloat()
+        val styledBg = bar.background.mutate() as GradientDrawable
+        styledBg.cornerRadius = cornerRadius
+        if (quality) {
+            if (immersive) {
+                // 胶囊由收起动画按 capsuleExpanded 控制整体透明度
+                styledBg.setColor(capsuleSurface)
+                styledBg.alpha = (capsuleExpanded * capsuleOpacity * 255).roundToInt().coerceIn(0, 255)
+            } else {
+                // 长条保留透明度设置；先把 Drawable alpha 归位，再写入带透明度的中性底色，
+                // 避免收起动画残留的 drawable alpha 或后置 setAlpha 覆盖颜色里的透明度。
+                styledBg.alpha = 255
+                styledBg.setColor(ColorUtils.withAlpha(capsuleSurface, capsuleOpacity))
+            }
         }
     }
 
     fun update(menuVisible: Boolean) {
-        applyCapsuleStyle()
         this.menuVisible = menuVisible
         val following = ReadAloud.followReadAloudPosition
         val isRun = BaseReadAloudService.isRun
@@ -297,6 +336,9 @@ class ReadAloudControls(
         binding.ivPauseAloud.contentDescription = context.getString(descRes)
         binding.ivCapsulePause.setImageResource(iconRes)
         binding.ivCapsulePause.contentDescription = context.getString(descRes)
+        // 底色、质感视效和透明度偏好属于样式状态，动画期间重复 update() 也必须立即刷新，
+        // 不能放在过渡保护提前返回之后，否则切换质感开关或调透明度会不生效。
+        applyControlStyle(immersive)
         // 动画期间朗读状态/菜单收起等会重复触发 update()；目标形态没变时直接保留当前动画状态，
         // 不能让 updateSize(false) 和 settleLegacyCompact() 清掉内容层宽度与固定点。
         val runningModeTarget = transitionModeTarget
@@ -316,40 +358,6 @@ class ReadAloudControls(
         binding.llBackToSpeech.isVisible = !showPause
         binding.llReadFromHere.isVisible = !showPause
         binding.vBarDivider.isVisible = !showPause
-        val background = context.bottomBackground
-        // The light theme's default text color is translucent. Only fade the control surface.
-        val foreground = ColorUtils.withAlpha(context.getPrimaryTextColor(ColorUtils.isColorLight(background)), 1f)
-        capsuleOpacity = prefs.getInt(PreferKey.readAloudControlsOpacity, 90).coerceIn(0, 100) / 100f
-        applyReadAloudControlStyle(
-            bar,
-            listOf(
-                binding.ivPauseAloud,
-                binding.ivCapsulePause,
-                binding.ivCapsuleStop,
-                binding.ivBackToSpeech,
-                binding.ivReadFromHere,
-            ),
-            listOf(binding.tvBackToSpeech, binding.tvReadFromHere),
-            binding.vBarDivider,
-            background, foreground,
-            prefs.getInt(PreferKey.readAloudControlsOpacity, 90), 1.dpToPx(), AppConfig.isEInkMode,
-        )
-        if (AppConfig.qualityVisual) {
-            // 质感视效：底色改为定死中性色、去描边；长条保留透明度设置，胶囊由收起动画按进度控制 alpha
-            val surface = if (immersive) {
-                capsuleSurface
-            } else {
-                ColorUtils.withAlpha(capsuleSurface, capsuleOpacity)
-            }
-            val bg = bar.background.mutate() as GradientDrawable
-            bg.setColor(surface)
-            bg.setStroke(0, 0)
-            bg.alpha = if (immersive) {
-                (capsuleExpanded * capsuleOpacity * 255).roundToInt().coerceIn(0, 255)
-            } else {
-                255
-            }
-        }
         if (immersive != immersiveMode) {
             if (wasVisible) {
                 switchMode(immersive, showPause)
@@ -1553,7 +1561,7 @@ internal fun applyReadAloudControlStyle(
     eInk: Boolean,
 ) {
     root.alpha = 1f
-    // elevation 不在此清零：交回 applyCapsuleStyle 统一管（智感 8dp、老分支 0），
+    // elevation 不在此清零：交回 applyControlStyle 统一管（质感 8dp、老分支 0），
     // 否则这里会把胶囊阴影 elevation 清成 0，投影画不出来。
     (root.background.mutate() as GradientDrawable).apply {
         setColor(ColorUtils.withAlpha(background, opacityPercent.coerceIn(0, 100) / 100f))
