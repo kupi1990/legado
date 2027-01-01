@@ -803,7 +803,8 @@ class ImmersiveListenActivity :
             if (BaseReadAloudService.isPlay()) R.drawable.ic_pause_24dp
             else R.drawable.ic_play_24dp
         )
-        qualityUi.setPlaying(BaseReadAloudService.isPlay(), true)
+        // 新 UI 按钮动画等本回调里的重活跑完再启动，避开主线程忙的那一下
+        binding.root.post { qualityUi.setPlaying(BaseReadAloudService.isPlay(), true) }
     }
 
     private fun upBookInfo() {
