@@ -378,6 +378,9 @@ class QualityUi(
         binding.qualityBottom.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             pager.onAnchorGeometryChanged()
             pager.invalidateSubtitleFade()
+            if (quality && showingSubtitleList && binding.qualityBottom.height > 0) {
+                applyCoverPageBottomCompensation(true)
+            }
         }
         applyQualityMode(false)
     }
