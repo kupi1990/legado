@@ -121,6 +121,9 @@ class ImmersiveListenActivity :
     private var adjustProgress = false
     /** 当前章没有真正正文（加载失败/占位/未生成）时锁住进度条：显示 0% 且不可点击拖动 */
     private var progressLocked = false
+    private val delayedPlayAnim = Runnable {
+        qualityUi.setPlaying(BaseReadAloudService.isPlay(), true)
+    }
     private var lyricOn = false
     private var menuCustomBtn: MenuItem? = null
     private val qualityUi by lazy { QualityUi(this, binding, subtitlePager) }
@@ -416,6 +419,7 @@ class ImmersiveListenActivity :
 
     override fun onDestroy() {
         binding.root.removeCallbacks(exitTransitionFallback)
+        binding.root.removeCallbacks(delayedPlayAnim)
         super.onDestroy()
         clearPendingStart()
         // 过渡被中断时把描边恢复成不透明，下次进入不会看到半透明
@@ -819,8 +823,9 @@ class ImmersiveListenActivity :
             if (BaseReadAloudService.isPlay()) R.drawable.ic_pause_24dp
             else R.drawable.ic_play_24dp
         )
-        // 新 UI 按钮动画等本回调里的重活跑完再启动，避开主线程忙的那一下
-        binding.root.post { qualityUi.setPlaying(BaseReadAloudService.isPlay(), true) }
+        // 临时试验：状态切换后延迟 320ms 再启动新 UI 按钮过渡动画，避开切换瞬间的界面刷新
+        binding.root.removeCallbacks(delayedPlayAnim)
+        binding.root.postDelayed(delayedPlayAnim, 320L)
     }
 
     private fun upBookInfo() {
