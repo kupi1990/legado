@@ -829,8 +829,8 @@ class ImmersiveListenActivity :
         lastPlayUiState = playing
         binding.root.removeCallbacks(delayedPlayAnim)
         if (playing && fromNotPlaying) {
-            // 暂停/停止→播放：延后 160ms 再触发新 UI 按钮过渡动画，避开起播瞬间主线程繁忙
-            binding.root.postDelayed(delayedPlayAnim, 160L)
+            // 暂停/停止→播放：延后 120ms 再触发新 UI 按钮过渡动画，避开起播瞬间主线程繁忙
+            binding.root.postDelayed(delayedPlayAnim, 120L)
         } else {
             qualityUi.setPlaying(playing, true)
         }
