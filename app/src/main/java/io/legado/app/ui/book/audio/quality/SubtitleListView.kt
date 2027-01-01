@@ -35,10 +35,10 @@ class SubtitleListView @JvmOverloads constructor(
     private val maskPaint = Paint().apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
-    // 沿用原字幕淡出曲线的位置与淡出量：0/8%/33%/67%/100% -> 0/0.25/0.58/0.83/0.90
-    private val maskPositions = floatArrayOf(0f, 0.08f, 0.33f, 0.67f, 1f)
-    private val maskFadeAmounts = floatArrayOf(0f, 0.25f, 0.58f, 0.83f, 0.90f)
-    private val maskColors = IntArray(5)
+    // 字幕底部淡出曲线：0/8%/31%/62%/92%/100% -> 0/0.20/0.50/0.78/0.90/0.95
+    private val maskPositions = floatArrayOf(0f, 0.08f, 0.31f, 0.62f, 0.92f, 1f)
+    private val maskFadeAmounts = floatArrayOf(0f, 0.20f, 0.50f, 0.78f, 0.90f, 0.95f)
+    private val maskColors = IntArray(6)
     private var cachedTop = Float.NaN
     private var cachedHeight = Float.NaN
     private var cachedAlpha = Float.NaN
