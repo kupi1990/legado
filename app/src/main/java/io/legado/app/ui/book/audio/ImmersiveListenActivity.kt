@@ -121,10 +121,8 @@ class ImmersiveListenActivity :
     private var adjustProgress = false
     /** 当前章没有真正正文（加载失败/占位/未生成）时锁住进度条：显示 0% 且不可点击拖动 */
     private var progressLocked = false
-    private var lastPlayUiState = BaseReadAloudService.isPlay()
-    private var playAnimPending = false
+    private var lastPlayUiState = false
     private val delayedPlayAnim = Runnable {
-        playAnimPending = false
         qualityUi.setPlaying(BaseReadAloudService.isPlay(), true)
     }
     private var lyricOn = false
@@ -827,20 +825,15 @@ class ImmersiveListenActivity :
             if (playing) R.drawable.ic_pause_24dp
             else R.drawable.ic_play_24dp
         )
-        if (!playing) {
-            binding.root.removeCallbacks(delayedPlayAnim)
-            playAnimPending = false
-            qualityUi.setPlaying(false, true)
-        } else if (!lastPlayUiState) {
-            // 临时试验：仅从暂停/停止首次切到播放时延迟 320ms 启动新 UI 按钮过渡动画
-            binding.root.removeCallbacks(delayedPlayAnim)
-            playAnimPending = true
-            binding.root.postDelayed(delayedPlayAnim, 320L)
-        } else if (!playAnimPending) {
-            // 同一轮播放里紧跟的重复 PLAY 不打断已排上的延迟；平时直接同步
-            qualityUi.setPlaying(true, true)
-        }
+        binding.root.removeCallbacks(delayedPlayAnim)
+        val resumeFromPause = playing && !lastPlayUiState
         lastPlayUiState = playing
+        if (resumeFromPause) {
+            // 临时试验：仅从暂停到播放时延迟 320ms 启动新 UI 按钮过渡动画，避开起播瞬间的界面刷新
+            binding.root.postDelayed(delayedPlayAnim, 320L)
+        } else {
+            qualityUi.setPlaying(playing, true)
+        }
     }
 
     private fun upBookInfo() {
