@@ -122,7 +122,8 @@ class ImmersiveListenActivity :
     /** 当前章没有真正正文（加载失败/占位/未生成）时锁住进度条：显示 0% 且不可点击拖动 */
     private var progressLocked = false
     private var lastPlayUiState: Boolean? = null
-    private val delayedPlayAnim = Runnable { qualityUi.setPlaying(true, true) }
+    /** 暂停/停止→播放后，等 TTS 起播回调（首次 TTS_PROGRESS）再触发新 UI 按钮过渡动画 */
+    private var pendingPlayAnimOnTts = false
     private var lyricOn = false
     private var menuCustomBtn: MenuItem? = null
     private val qualityUi by lazy { QualityUi(this, binding, subtitlePager) }
@@ -418,7 +419,6 @@ class ImmersiveListenActivity :
 
     override fun onDestroy() {
         binding.root.removeCallbacks(exitTransitionFallback)
-        binding.root.removeCallbacks(delayedPlayAnim)
         super.onDestroy()
         clearPendingStart()
         // 过渡被中断时把描边恢复成不透明，下次进入不会看到半透明
@@ -827,11 +827,11 @@ class ImmersiveListenActivity :
         if (playing == lastPlayUiState) return
         val fromNotPlaying = lastPlayUiState == false
         lastPlayUiState = playing
-        binding.root.removeCallbacks(delayedPlayAnim)
         if (playing && fromNotPlaying) {
-            // 暂停/停止→播放：延后 120ms 再触发新 UI 按钮过渡动画，避开起播瞬间主线程繁忙
-            binding.root.postDelayed(delayedPlayAnim, 120L)
+            // 暂停/停止→播放：等 TTS 起播回调（首次 TTS_PROGRESS）后再触发新 UI 按钮过渡动画
+            pendingPlayAnimOnTts = true
         } else {
+            pendingPlayAnimOnTts = false
             qualityUi.setPlaying(playing, true)
         }
     }
@@ -1402,6 +1402,10 @@ class ImmersiveListenActivity :
         }
         observeEventSticky<Int>(EventBus.TTS_PROGRESS) {
             upChapterInfo()
+            if (pendingPlayAnimOnTts) {
+                pendingPlayAnimOnTts = false
+                qualityUi.setPlaying(true, true)
+            }
         }
         observeEventSticky<Int>(EventBus.READ_ALOUD_DS) { upTimerText() }
         observeEventSticky<Int>(EventBus.READ_ALOUD_CHAPTER_STOP) { upTimerText() }
